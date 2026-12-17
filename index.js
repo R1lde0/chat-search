@@ -1,110 +1,183 @@
 /**
- * 聊天记录搜索 - SillyTavern 第三方扩展
+ * 聊天记录搜索 - SillyTavern / TauriTavern 扩展
  *
  * 在当前聊天记录中搜索关键词，支持正则表达式、全词匹配、大小写敏感、
  * 消息类型过滤，点击结果可跳转到对应消息并高亮。
+ *
+ * 兼容 SillyTavern 桌面版和 TauriTavern 移动版。
+ * 不使用静态 ES module import，通过全局对象和动态 import 获取依赖。
  */
 
-import { extension_settings, getContext } from "../../../extensions.js";
-import { saveSettingsDebounced, eventSource, event_types } from "../../../../script.js";
+const MODULE_NAME = 'chat-search';
+const MODULE_VERSION = '1.1.0';
+
+// ==================== 全局对象获取 ====================
+
+/** 通过全局 SillyTavern 对象获取上下文 */
+function getContext() {
+    if (typeof SillyTavern !== 'undefined' && SillyTavern.getContext) {
+        return SillyTavern.getContext();
+    }
+    return null;
+}
+
+/** 全局 toastr 通知 */
+function getToastr() {
+    return globalThis.toastr || window.toastr;
+}
+
+// 模块级变量（通过动态 import 填充）
+let extSettings = null;
+let saveSettingsFn = null;
+
+// ==================== 动态加载依赖 ====================
+
+async function loadDependencies() {
+    // 加载 extensions.js → extension_settings
+    try {
+        const ext = await import('../../../extensions.js');
+        if (ext.extension_settings) {
+            extSettings = ext.extension_settings;
+        }
+    } catch (e) {
+        console.warn(`[${MODULE_NAME}] extensions.js 加载失败，使用内存回退:`, e.message);
+    }
+
+    // 加载 script.js → saveSettingsDebounced
+    try {
+        const script = await import('../../../../script.js');
+        if (script.saveSettingsDebounced) {
+            saveSettingsFn = script.saveSettingsDebounced;
+        }
+    } catch (e) {
+        console.warn(`[${MODULE_NAME}] script.js 加载失败:`, e.message);
+        saveSettingsFn = globalThis.saveSettingsDebounced || function () {};
+    }
+
+    // 注册斜杠命令
+    try {
+        const slash = await import('../../../slash-commands.js');
+        if (slash.registerSlashCommand) {
+            slash.registerSlashCommand(
+                'chat-search',
+                () => openSearchPanel(),
+                ['cs', 'searchchat'],
+                '打开聊天记录搜索面板',
+                true,
+                true
+            );
+        }
+    } catch (e) {
+        console.warn(`[${MODULE_NAME}] 斜杠命令注册失败（不影响核心功能）:`, e.message);
+    }
+}
 
 // ==================== 扩展配置 ====================
-
-const extensionName = "chat-search";
-const extensionFolderPath = `scripts/extensions/third-party/${extensionName}`;
 
 const defaultSettings = {
     caseSensitive: false,
     useRegex: false,
     wholeWord: false,
-    filter: "all", // all | user | character | system
+    filter: 'all', // all | user | character | system
     searchSwipes: false,
-    contextLength: 80, // 结果上下文字符数
+    contextLength: 80,
 };
+
+// 内存回退设置（当 extension_settings 不可用时）
+const fallbackSettings = {};
+
+// ==================== 设置管理 ====================
+
+function getSettings() {
+    if (extSettings && extSettings[MODULE_NAME] !== undefined) {
+        extSettings[MODULE_NAME] = extSettings[MODULE_NAME] || {};
+        if (Object.keys(extSettings[MODULE_NAME]).length === 0) {
+            Object.assign(extSettings[MODULE_NAME], defaultSettings);
+        }
+        for (const key in defaultSettings) {
+            if (extSettings[MODULE_NAME][key] === undefined) {
+                extSettings[MODULE_NAME][key] = defaultSettings[key];
+            }
+        }
+        return extSettings[MODULE_NAME];
+    }
+    // 回退到内存
+    if (Object.keys(fallbackSettings).length === 0) {
+        Object.assign(fallbackSettings, defaultSettings);
+    }
+    for (const key in defaultSettings) {
+        if (fallbackSettings[key] === undefined) {
+            fallbackSettings[key] = defaultSettings[key];
+        }
+    }
+    return fallbackSettings;
+}
+
+function saveSettingsDebounced() {
+    if (saveSettingsFn) saveSettingsFn();
+}
 
 // ==================== 运行时状态 ====================
 
-let searchResults = [];      // 当前搜索结果数组
-let currentResultIndex = -1; // 当前选中的结果索引（用于上/下导航）
-let debounceTimer = null;    // 搜索防抖计时器
-let panelOpen = false;       // 面板是否打开
+let searchResults = [];
+let currentResultIndex = -1;
+let debounceTimer = null;
+let panelOpen = false;
 
 // ==================== 工具函数 ====================
 
-/** 获取扩展设置 */
-function getSettings() {
-    extension_settings[extensionName] = extension_settings[extensionName] || {};
-    if (Object.keys(extension_settings[extensionName]).length === 0) {
-        Object.assign(extension_settings[extensionName], defaultSettings);
-    }
-    // 补齐缺失字段
-    for (const key in defaultSettings) {
-        if (extension_settings[extensionName][key] === undefined) {
-            extension_settings[extensionName][key] = defaultSettings[key];
-        }
-    }
-    return extension_settings[extensionName];
-}
-
-/** 转义 HTML 特殊字符，防止 XSS */
 function escapeHtml(text) {
-    if (!text) return "";
-    const div = document.createElement("div");
+    if (!text) return '';
+    const div = document.createElement('div');
     div.textContent = text;
     return div.innerHTML;
 }
 
-/** 转义正则表达式特殊字符 */
 function escapeRegExp(string) {
-    return string.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+    return string.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
 }
 
-/** 去除 HTML 标签，返回纯文本 */
 function stripHtml(html) {
-    if (!html) return "";
-    const tmp = document.createElement("div");
+    if (!html) return '';
+    const tmp = document.createElement('div');
     tmp.innerHTML = html;
-    return tmp.textContent || tmp.innerText || "";
+    return tmp.textContent || tmp.innerText || '';
 }
 
-/** 防抖函数 */
 function debounce(fn, delay) {
-    return function (...args) {
+    return function () {
+        const args = arguments;
         clearTimeout(debounceTimer);
         debounceTimer = setTimeout(() => fn.apply(this, args), delay);
     };
 }
 
-/** 获取消息的显示名称 */
 function getMessageDisplayName(message) {
-    if (!message) return "未知";
-    if (message.is_system) return message.name || "系统";
-    if (message.is_user) return message.name || getContext().name1 || "用户";
-    return message.name || getContext().name2 || "角色";
+    if (!message) return '未知';
+    const ctx = getContext();
+    if (message.is_system) return message.name || '系统';
+    if (message.is_user) return message.name || (ctx && ctx.name1) || '用户';
+    return message.name || (ctx && ctx.name2) || '角色';
 }
 
-/** 获取消息图标（按类型） */
 function getMessageIcon(message) {
-    if (!message) return "fa-comment";
-    if (message.is_system) return "fa-circle-info";
-    if (message.is_user) return "fa-user";
-    return "fa-robot";
+    if (!message) return 'fa-comment';
+    if (message.is_system) return 'fa-circle-info';
+    if (message.is_user) return 'fa-user';
+    return 'fa-robot';
 }
 
-/** 获取消息类型标签 */
 function getMessageTypeLabel(message) {
-    if (!message) return "";
-    if (message.is_system) return "系统";
-    if (message.is_user) return "用户";
-    return "角色";
+    if (!message) return '';
+    if (message.is_system) return '系统';
+    if (message.is_user) return '用户';
+    return '角色';
 }
 
-/** 截取匹配周围的上下文文本 */
 function truncateContext(text, matchStart, matchEnd, contextLength) {
     const before = text.substring(Math.max(0, matchStart - contextLength), matchStart);
     const match = text.substring(matchStart, matchEnd);
     const after = text.substring(matchEnd, Math.min(text.length, matchEnd + contextLength));
-
     return {
         before: escapeHtml(before),
         match: escapeHtml(match),
@@ -116,17 +189,11 @@ function truncateContext(text, matchStart, matchEnd, contextLength) {
 
 // ==================== 搜索核心逻辑 ====================
 
-/**
- * 执行搜索
- * @param {string} query - 搜索关键词
- * @returns {Array} 搜索结果数组
- */
 function performSearch(query) {
     const settings = getSettings();
-    const context = getContext();
-    const chat = context.chat;
+    const ctx = getContext();
+    const chat = ctx ? ctx.chat : null;
 
-    // 清空结果
     searchResults = [];
     currentResultIndex = -1;
 
@@ -134,7 +201,6 @@ function performSearch(query) {
         return [];
     }
 
-    // 构建搜索正则表达式
     let regex;
     try {
         let pattern;
@@ -143,56 +209,48 @@ function performSearch(query) {
             pattern = query;
         } else if (settings.wholeWord) {
             pattern = escapeRegExp(query);
-            // 使用 Unicode 属性转义匹配词边界（支持中英文）
             pattern = `(?:^|[^\\p{L}\\p{N}_])(${pattern})(?![\\p{L}\\p{N}_])`;
             useUnicode = true;
         } else {
             pattern = escapeRegExp(query);
         }
 
-        let flags = settings.caseSensitive ? "g" : "gi";
-        if (useUnicode) flags += "u";
+        let flags = settings.caseSensitive ? 'g' : 'gi';
+        if (useUnicode) flags += 'u';
         regex = new RegExp(pattern, flags);
     } catch (err) {
-        return { error: "正则表达式无效: " + err.message };
+        return { error: '正则表达式无效: ' + err.message };
     }
 
-    // 遍历消息进行搜索
     for (let i = 0; i < chat.length; i++) {
         const message = chat[i];
         if (!message || !message.mes) continue;
 
-        // 消息类型过滤
-        if (settings.filter !== "all") {
-            if (settings.filter === "user" && !message.is_user) continue;
-            if (settings.filter === "character" && (message.is_user || message.is_system)) continue;
-            if (settings.filter === "system" && !message.is_system) continue;
+        if (settings.filter !== 'all') {
+            if (settings.filter === 'user' && !message.is_user) continue;
+            if (settings.filter === 'character' && (message.is_user || message.is_system)) continue;
+            if (settings.filter === 'system' && !message.is_system) continue;
         }
 
-        // 获取搜索文本（去除 HTML 标签）
         const searchText = stripHtml(message.mes);
 
-        // 执行搜索
         regex.lastIndex = 0;
         let match;
         while ((match = regex.exec(searchText)) !== null) {
-            // 防止零长度匹配导致死循环
             if (match.index === regex.lastIndex) {
                 regex.lastIndex++;
             }
 
-            const matchStart = match.index;
-            // 对于全词匹配，使用第一个捕获组的位置
             let actualMatchText = match[0];
-            let actualStart = matchStart;
+            let actualStart = match.index;
 
             if (settings.wholeWord && !settings.useRegex && match[1]) {
                 actualMatchText = match[1];
-                actualStart = matchStart + match[0].indexOf(match[1]);
+                actualStart = match.index + match[0].indexOf(match[1]);
             }
 
             const actualEnd = actualStart + actualMatchText.length;
-            const ctx = truncateContext(searchText, actualStart, actualEnd, settings.contextLength);
+            const ctxResult = truncateContext(searchText, actualStart, actualEnd, settings.contextLength);
 
             searchResults.push({
                 messageId: i,
@@ -201,20 +259,19 @@ function performSearch(query) {
                 typeLabel: getMessageTypeLabel(message),
                 isUser: !!message.is_user,
                 isSystem: !!message.is_system,
-                sendDate: message.send_date || "",
+                sendDate: message.send_date || '',
                 matchText: actualMatchText,
-                contextBefore: ctx.before,
-                contextMatch: ctx.match,
-                contextAfter: ctx.after,
-                hasBefore: ctx.hasBefore,
-                hasAfter: ctx.hasAfter,
+                contextBefore: ctxResult.before,
+                contextMatch: ctxResult.match,
+                contextAfter: ctxResult.after,
+                hasBefore: ctxResult.hasBefore,
+                hasAfter: ctxResult.hasAfter,
             });
         }
 
-        // 如果启用搜索 swipes（替代回复）
         if (settings.searchSwipes && message.swipes && message.swipes.length > 1) {
             for (let s = 0; s < message.swipes.length; s++) {
-                if (s === (message.swipe_id || 0)) continue; // 跳过当前 swipe（已搜索）
+                if (s === (message.swipe_id || 0)) continue;
                 const swipeText = stripHtml(message.swipes[s]);
                 regex.lastIndex = 0;
                 let swipeMatch;
@@ -222,7 +279,7 @@ function performSearch(query) {
                     if (swipeMatch.index === regex.lastIndex) {
                         regex.lastIndex++;
                     }
-                    const ctx = truncateContext(
+                    const ctxResult = truncateContext(
                         swipeText,
                         swipeMatch.index,
                         swipeMatch.index + swipeMatch[0].length,
@@ -236,13 +293,13 @@ function performSearch(query) {
                         typeLabel: getMessageTypeLabel(message),
                         isUser: !!message.is_user,
                         isSystem: !!message.is_system,
-                        sendDate: message.send_date || "",
+                        sendDate: message.send_date || '',
                         matchText: swipeMatch[0],
-                        contextBefore: ctx.before,
-                        contextMatch: ctx.match,
-                        contextAfter: ctx.after,
-                        hasBefore: ctx.hasBefore,
-                        hasAfter: ctx.hasAfter,
+                        contextBefore: ctxResult.before,
+                        contextMatch: ctxResult.match,
+                        contextAfter: ctxResult.after,
+                        hasBefore: ctxResult.hasBefore,
+                        hasAfter: ctxResult.hasAfter,
                     });
                 }
             }
@@ -254,54 +311,51 @@ function performSearch(query) {
 
 // ==================== 结果渲染 ====================
 
-/** 渲染搜索结果列表 */
 function renderResults(results) {
-    const $results = $("#chat-search-results");
-    const $stats = $("#chat-search-stats");
-    const $prev = $("#chat-search-prev");
-    const $next = $("#chat-search-next");
+    const $ = jQuery;
+    const $results = $('#chat-search-results');
+    const $stats = $('#chat-search-stats');
+    const $prev = $('#chat-search-prev');
+    const $next = $('#chat-search-next');
 
-    // 处理错误
     if (results && results.error) {
         $results.html(`<div class="chat-search-error"><i class="fa-solid fa-triangle-exclamation"></i> ${escapeHtml(results.error)}</div>`);
-        $stats.text("搜索出错");
-        $prev.prop("disabled", true);
-        $next.prop("disabled", true);
+        $stats.text('搜索出错');
+        $prev.prop('disabled', true);
+        $next.prop('disabled', true);
         return;
     }
 
     const count = results.length;
 
-    // 更新统计
     if (count === 0) {
-        const query = $("#chat-search-input").val();
+        const query = $('#chat-search-input').val();
         if (query) {
             $results.html(`<div class="chat-search-empty"><i class="fa-solid fa-magnifying-glass"></i><p>未找到匹配 "<strong>${escapeHtml(query)}</strong>" 的结果</p></div>`);
-            $stats.text("0 个结果");
+            $stats.text('0 个结果');
         } else {
             $results.html(`<div class="chat-search-empty"><i class="fa-solid fa-keyboard"></i><p>输入关键词开始搜索当前聊天记录</p></div>`);
-            $stats.text("输入关键词开始搜索");
+            $stats.text('输入关键词开始搜索');
         }
-        $prev.prop("disabled", true);
-        $next.prop("disabled", true);
+        $prev.prop('disabled', true);
+        $next.prop('disabled', true);
         return;
     }
 
     $stats.text(`找到 ${count} 个结果`);
-    $prev.prop("disabled", count < 2);
-    $next.prop("disabled", count < 2);
+    $prev.prop('disabled', count < 2);
+    $next.prop('disabled', count < 2);
 
-    // 渲染结果列表
     const html = results
         .map((result, index) => {
-            const prefix = result.hasBefore ? '<span class="chat-search-ellipsis">…</span>' : "";
-            const suffix = result.hasAfter ? '<span class="chat-search-ellipsis">…</span>' : "";
+            const prefix = result.hasBefore ? '<span class="chat-search-ellipsis">…</span>' : '';
+            const suffix = result.hasAfter ? '<span class="chat-search-ellipsis">…</span>' : '';
             const swipeTag = result.swipeIndex !== undefined
                 ? `<span class="chat-search-result-swipe">替代回复 #${result.swipeIndex + 1}</span>`
-                : "";
+                : '';
 
             return `
-                <div class="chat-search-result ${result.isUser ? "is-user" : result.isSystem ? "is-system" : "is-character"}"
+                <div class="chat-search-result ${result.isUser ? 'is-user' : result.isSystem ? 'is-system' : 'is-character'}"
                      data-index="${index}" data-message-id="${result.messageId}">
                     <div class="chat-search-result-header">
                         <span class="chat-search-result-name">
@@ -317,72 +371,66 @@ function renderResults(results) {
                     </div>
                 </div>`;
         })
-        .join("");
+        .join('');
 
     $results.html(html);
 
-    // 默认选中第一个结果
     if (count > 0) {
         currentResultIndex = 0;
         updateActiveResult();
     }
 }
 
-/** 更新当前选中的结果样式 */
 function updateActiveResult() {
-    $(".chat-search-result").removeClass("active");
+    const $ = jQuery;
+    $('.chat-search-result').removeClass('active');
     if (currentResultIndex >= 0 && currentResultIndex < searchResults.length) {
         const $result = $(`.chat-search-result[data-index="${currentResultIndex}"]`);
-        $result.addClass("active");
-        // 确保选中项在可视区域内
+        $result.addClass('active');
         const resultEl = $result[0];
         if (resultEl) {
-            const container = $("#chat-search-results")[0];
-            const containerRect = container.getBoundingClientRect();
-            const resultRect = resultEl.getBoundingClientRect();
-            if (resultRect.top < containerRect.top || resultRect.bottom > containerRect.bottom) {
-                resultEl.scrollIntoView({ block: "nearest" });
+            const container = $('#chat-search-results')[0];
+            if (container) {
+                const containerRect = container.getBoundingClientRect();
+                const resultRect = resultEl.getBoundingClientRect();
+                if (resultRect.top < containerRect.top || resultRect.bottom > containerRect.bottom) {
+                    resultEl.scrollIntoView({ block: 'nearest' });
+                }
             }
         }
     }
 
-    // 更新导航按钮状态
     const count = searchResults.length;
-    $("#chat-search-prev").prop("disabled", count < 2 || currentResultIndex <= 0);
-    $("#chat-search-next").prop("disabled", count < 2 || currentResultIndex >= count - 1);
+    $('#chat-search-prev').prop('disabled', count < 2 || currentResultIndex <= 0);
+    $('#chat-search-next').prop('disabled', count < 2 || currentResultIndex >= count - 1);
 }
 
 // ==================== 消息跳转 ====================
 
-/** 跳转到指定消息 */
 function jumpToMessage(messageId) {
+    const $ = jQuery;
     const $mes = $(`.mes[mesid="${messageId}"]`);
     if ($mes.length === 0) {
-        // 消息可能不在当前加载的范围内
-        if (typeof toastr !== "undefined") {
-            toastr.warning("该消息不在当前视图中，可能需要加载更多消息");
-        }
+        const toastr = getToastr();
+        if (toastr) toastr.warning('该消息不在当前视图中，可能需要加载更多消息');
         return;
     }
 
-    // 平滑滚动到消息
-    $mes[0].scrollIntoView({ behavior: "smooth", block: "center" });
+    $mes[0].scrollIntoView({ behavior: 'smooth', block: 'center' });
 
-    // 临时高亮目标消息
-    $(".chat-search-jump-highlight").removeClass("chat-search-jump-highlight");
-    $mes.addClass("chat-search-jump-highlight");
+    $('.chat-search-jump-highlight').removeClass('chat-search-jump-highlight');
+    $mes.addClass('chat-search-jump-highlight');
     setTimeout(() => {
-        $mes.removeClass("chat-search-jump-highlight");
+        $mes.removeClass('chat-search-jump-highlight');
     }, 3000);
 }
 
-// ==================== 导航功能 ====================
+// ==================== 导航 ====================
 
-/** 导航到上一个/下一个结果 */
 function navigateResult(direction) {
     if (searchResults.length === 0) return;
 
-    if (direction === "next") {
+    if (direction === 'next') {
         currentResultIndex = Math.min(currentResultIndex + 1, searchResults.length - 1);
     } else {
         currentResultIndex = Math.max(currentResultIndex - 1, 0);
@@ -390,7 +438,6 @@ function navigateResult(direction) {
 
     updateActiveResult();
 
-    // 跳转到对应消息
     if (currentResultIndex >= 0 && currentResultIndex < searchResults.length) {
         jumpToMessage(searchResults[currentResultIndex].messageId);
     }
@@ -398,24 +445,22 @@ function navigateResult(direction) {
 
 // ==================== 搜索执行 ====================
 
-/** 执行搜索并渲染结果（带防抖） */
 const doSearch = debounce(function () {
-    const query = $("#chat-search-input").val().trim();
+    const query = jQuery('#chat-search-input').val().trim();
     const results = performSearch(query);
     renderResults(results);
 }, 300);
 
-/** 立即执行搜索（不带防抖） */
 function doSearchImmediate() {
     clearTimeout(debounceTimer);
-    const query = $("#chat-search-input").val().trim();
+    const query = jQuery('#chat-search-input').val().trim();
     const results = performSearch(query);
     renderResults(results);
 }
 
-/** 清空搜索 */
 function clearSearch() {
-    $("#chat-search-input").val("");
+    const $ = jQuery;
+    $('#chat-search-input').val('');
     searchResults = [];
     currentResultIndex = -1;
     renderResults([]);
@@ -423,23 +468,19 @@ function clearSearch() {
 
 // ==================== 面板控制 ====================
 
-/** 打开搜索面板 */
 function openSearchPanel() {
-    $("#chat-search-overlay").removeClass("hidden");
+    jQuery('#chat-search-overlay').removeClass('hidden');
     panelOpen = true;
-    // 聚焦搜索框
     setTimeout(() => {
-        $("#chat-search-input").focus();
+        jQuery('#chat-search-input').focus();
     }, 100);
 }
 
-/** 关闭搜索面板 */
 function closeSearchPanel() {
-    $("#chat-search-overlay").addClass("hidden");
+    jQuery('#chat-search-overlay').addClass('hidden');
     panelOpen = false;
 }
 
-/** 切换面板显示状态 */
 function toggleSearchPanel() {
     if (panelOpen) {
         closeSearchPanel();
@@ -450,39 +491,41 @@ function toggleSearchPanel() {
 
 // ==================== UI 创建 ====================
 
-/** 创建搜索按钮 */
 function createSearchButton() {
+    const $ = jQuery;
+    if ($('#chat-search-btn').length) return;
+
     const button = `
         <div id="chat-search-btn" class="chat-search-btn" title="搜索聊天记录 (Ctrl+Shift+F)">
             <i class="fa-solid fa-magnifying-glass"></i>
         </div>`;
 
-    // 尝试添加到聊天顶部设置栏（兼容不同版本 SillyTavern 的 DOM 结构）
     const $header = $(
-        "#chat-settings, " +
-        "#top-settings .flex1, " +
-        "#right-nav-panel .flex1, " +
-        "#chat-settings-buttons, " +
-        ".chat-header, " +
-        "#options_button"
+        '#chat-settings, ' +
+        '#top-settings .flex1, ' +
+        '#right-nav-panel .flex1, ' +
+        '#chat-settings-buttons, ' +
+        '.chat-header, ' +
+        '#options_button'
     ).first();
+
     if ($header.length) {
         $header.append(button);
     } else {
-        // 回退：添加到 body 作为固定浮动按钮
-        $("body").append(button);
-        $("#chat-search-btn").addClass("chat-search-btn-floating");
+        $('body').append(button);
+        $('#chat-search-btn').addClass('chat-search-btn-floating');
     }
 }
 
-/** 创建搜索面板 */
 function createSearchPanel() {
+    const $ = jQuery;
+    if ($('#chat-search-overlay').length) return;
+
     const settings = getSettings();
 
     const panel = `
         <div id="chat-search-overlay" class="chat-search-overlay hidden">
             <div id="chat-search-panel" class="chat-search-panel">
-                <!-- 头部 -->
                 <div class="chat-search-panel-header">
                     <h3>
                         <i class="fa-solid fa-magnifying-glass"></i>
@@ -493,14 +536,12 @@ function createSearchPanel() {
                     </button>
                 </div>
 
-                <!-- 搜索框 -->
                 <div class="chat-search-input-group">
                     <i class="fa-solid fa-magnifying-glass chat-search-input-icon"></i>
                     <input type="text" id="chat-search-input" class="chat-search-input"
                            placeholder="输入搜索关键词..." autocomplete="off" spellcheck="false">
                 </div>
 
-                <!-- 选项栏 -->
                 <div class="chat-search-options">
                     <select id="chat-search-filter" class="chat-search-filter" title="消息类型过滤">
                         <option value="all">全部消息</option>
@@ -522,7 +563,6 @@ function createSearchPanel() {
                     </label>
                 </div>
 
-                <!-- 统计和导航 -->
                 <div class="chat-search-toolbar">
                     <span id="chat-search-stats" class="chat-search-stats">输入关键词开始搜索</span>
                     <div class="chat-search-nav">
@@ -535,7 +575,6 @@ function createSearchPanel() {
                     </div>
                 </div>
 
-                <!-- 结果列表 -->
                 <div id="chat-search-results" class="chat-search-results">
                     <div class="chat-search-empty">
                         <i class="fa-solid fa-keyboard"></i>
@@ -543,7 +582,6 @@ function createSearchPanel() {
                     </div>
                 </div>
 
-                <!-- 底部提示 -->
                 <div class="chat-search-footer">
                     <span><kbd>Enter</kbd> 跳转</span>
                     <span><kbd>Shift</kbd>+<kbd>Enter</kbd> 上一个</span>
@@ -553,146 +591,111 @@ function createSearchPanel() {
             </div>
         </div>`;
 
-    $("body").append(panel);
+    $('body').append(panel);
 
-    // 恢复设置到 UI
-    $("#chat-search-filter").val(settings.filter);
-    $("#chat-search-case").prop("checked", settings.caseSensitive);
-    $("#chat-search-regex").prop("checked", settings.useRegex);
-    $("#chat-search-whole").prop("checked", settings.wholeWord);
-    $("#chat-search-swipes").prop("checked", settings.searchSwipes);
+    $('#chat-search-filter').val(settings.filter);
+    $('#chat-search-case').prop('checked', settings.caseSensitive);
+    $('#chat-search-regex').prop('checked', settings.useRegex);
+    $('#chat-search-whole').prop('checked', settings.wholeWord);
+    $('#chat-search-swipes').prop('checked', settings.searchSwipes);
 }
 
 // ==================== 事件绑定 ====================
 
-/** 绑定所有事件 */
 function bindEvents() {
-    // 搜索按钮点击
-    $(document).on("click", "#chat-search-btn", toggleSearchPanel);
+    const $ = jQuery;
 
-    // 关闭按钮
-    $(document).on("click", "#chat-search-close", closeSearchPanel);
-
-    // 点击遮罩层关闭
-    $(document).on("click", "#chat-search-overlay", function (e) {
+    $(document).on('click', '#chat-search-btn', toggleSearchPanel);
+    $(document).on('click', '#chat-search-close', closeSearchPanel);
+    $(document).on('click', '#chat-search-overlay', function (e) {
         if (e.target === this) closeSearchPanel();
     });
 
-    // 搜索输入
-    $(document).on("input", "#chat-search-input", doSearch);
+    $(document).on('input', '#chat-search-input', doSearch);
 
-    // 搜索框键盘事件
-    $(document).on("keydown", "#chat-search-input", function (e) {
-        if (e.key === "Enter") {
+    $(document).on('keydown', '#chat-search-input', function (e) {
+        if (e.key === 'Enter') {
             e.preventDefault();
             if (e.shiftKey) {
-                navigateResult("prev");
+                navigateResult('prev');
             } else {
-                navigateResult("next");
+                navigateResult('next');
             }
-        } else if (e.key === "Escape") {
+        } else if (e.key === 'Escape') {
             e.preventDefault();
             closeSearchPanel();
         }
     });
 
-    // 过滤器变化
-    $(document).on("change", "#chat-search-filter", function () {
+    $(document).on('change', '#chat-search-filter', function () {
         getSettings().filter = $(this).val();
         saveSettingsDebounced();
         doSearchImmediate();
     });
 
-    // 选项变化
-    $(document).on("change", "#chat-search-case", function () {
-        getSettings().caseSensitive = $(this).prop("checked");
+    $(document).on('change', '#chat-search-case', function () {
+        getSettings().caseSensitive = $(this).prop('checked');
         saveSettingsDebounced();
         doSearchImmediate();
     });
 
-    $(document).on("change", "#chat-search-regex", function () {
-        getSettings().useRegex = $(this).prop("checked");
-        // 正则模式和全词匹配互斥
-        if ($(this).prop("checked")) {
-            $("#chat-search-whole").prop("checked", false);
+    $(document).on('change', '#chat-search-regex', function () {
+        getSettings().useRegex = $(this).prop('checked');
+        if ($(this).prop('checked')) {
+            $('#chat-search-whole').prop('checked', false);
             getSettings().wholeWord = false;
         }
         saveSettingsDebounced();
         doSearchImmediate();
     });
 
-    $(document).on("change", "#chat-search-whole", function () {
-        getSettings().wholeWord = $(this).prop("checked");
-        // 全词匹配和正则模式互斥
-        if ($(this).prop("checked")) {
-            $("#chat-search-regex").prop("checked", false);
+    $(document).on('change', '#chat-search-whole', function () {
+        getSettings().wholeWord = $(this).prop('checked');
+        if ($(this).prop('checked')) {
+            $('#chat-search-regex').prop('checked', false);
             getSettings().useRegex = false;
         }
         saveSettingsDebounced();
         doSearchImmediate();
     });
 
-    $(document).on("change", "#chat-search-swipes", function () {
-        getSettings().searchSwipes = $(this).prop("checked");
+    $(document).on('change', '#chat-search-swipes', function () {
+        getSettings().searchSwipes = $(this).prop('checked');
         saveSettingsDebounced();
         doSearchImmediate();
     });
 
-    // 导航按钮
-    $(document).on("click", "#chat-search-prev", () => navigateResult("prev"));
-    $(document).on("click", "#chat-search-next", () => navigateResult("next"));
+    $(document).on('click', '#chat-search-prev', () => navigateResult('prev'));
+    $(document).on('click', '#chat-search-next', () => navigateResult('next'));
 
-    // 搜索结果点击跳转
-    $(document).on("click", ".chat-search-result", function () {
-        const index = parseInt($(this).data("index"));
-        const messageId = parseInt($(this).data("message-id"));
+    $(document).on('click', '.chat-search-result', function () {
+        const index = parseInt($(this).data('index'));
+        const messageId = parseInt($(this).data('message-id'));
         currentResultIndex = index;
         updateActiveResult();
         jumpToMessage(messageId);
     });
 
-    // 全局快捷键: Ctrl+Shift+F
-    $(document).on("keydown", function (e) {
-        if (e.ctrlKey && e.shiftKey && (e.key === "F" || e.key === "f")) {
+    $(document).on('keydown', function (e) {
+        if (e.ctrlKey && e.shiftKey && (e.key === 'F' || e.key === 'f')) {
             e.preventDefault();
             toggleSearchPanel();
         }
     });
 
-    // 监听聊天切换事件，清除搜索
-    if (eventSource && event_types) {
-        eventSource.on(event_types.CHAT_CHANGED, () => {
-            clearSearch();
-        });
-    }
-}
-
-// ==================== 斜杠命令注册 ====================
-
-/** 注册斜杠命令 */
-async function registerCommands() {
-    try {
-        const slashModule = await import("../../../slash-commands.js");
-        if (slashModule.registerSlashCommand) {
-            slashModule.registerSlashCommand(
-                "chat-search",
-                () => openSearchPanel(),
-                ["cs", "searchchat"],
-                "打开聊天记录搜索面板",
-                true,
-                true
-            );
-        }
-    } catch (e) {
-        console.warn("[ChatSearch] 斜杠命令注册失败（不影响核心功能）:", e);
+    // 监听聊天切换事件（使用全局 eventSource）
+    const es = globalThis.eventSource;
+    const et = globalThis.event_types;
+    if (es && et && et.CHAT_CHANGED) {
+        es.on(et.CHAT_CHANGED, () => clearSearch());
     }
 }
 
 // ==================== 初始化 ====================
 
-jQuery(() => {
-    // 加载设置
-    getSettings();
+async function init() {
+    // 动态加载依赖
+    await loadDependencies();
 
     // 创建 UI
     createSearchButton();
@@ -701,8 +704,26 @@ jQuery(() => {
     // 绑定事件
     bindEvents();
 
-    // 注册斜杠命令
-    registerCommands();
+    console.log(`[${MODULE_NAME}] 聊天记录搜索扩展已加载 v${MODULE_VERSION}`);
+}
 
-    console.log("[ChatSearch] 聊天记录搜索扩展已加载。按 Ctrl+Shift+F 或点击放大镜按钮开始搜索。");
+// 使用 jQuery 或 DOMContentLoaded 启动
+if (typeof jQuery !== 'undefined') {
+    jQuery(init);
+} else if (document.readyState === 'loading') {
+    document.addEventListener('DOMContentLoaded', init);
+} else {
+    init();
+}
+
+// 延迟重试：确保在 TauriTavern 移动端上 UI 元素已就绪
+globalThis.eventSource?.on?.('app_ready', () => {
+    setTimeout(() => {
+        createSearchButton();
+        createSearchPanel();
+    }, 500);
 });
+
+setTimeout(() => {
+    createSearchButton();
+}, 1500);
