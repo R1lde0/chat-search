@@ -491,21 +491,62 @@ function toggleSearchPanel() {
 
 // ==================== UI 创建 ====================
 
+/** 在弹出菜单中添加"搜索聊天记录"选项 */
+function createSearchMenuItem() {
+    const $ = jQuery;
+    if ($('#chat-search-menu-item').length) return; // 已存在则跳过
+
+    // SillyTavern / TauriTavern 的弹出菜单（聊天操作菜单）
+    // 菜单项使用 list-group-item 类，自动适配主题样式
+    const menuItem = `
+        <div class="list-group-item" id="chat-search-menu-item" style="cursor:pointer; display:flex; align-items:center; gap:8px;">
+            <i class="fa-solid fa-magnifying-glass"></i>
+            <span>搜索聊天记录</span>
+        </div>`;
+
+    // 尝试多个可能的菜单容器选择器
+    const menuSelectors = [
+        '#dialogue_del_menu',
+        '#options .list-group',
+        '#options_sheld .list-group',
+        '.options_panel .list-group',
+    ];
+
+    for (const sel of menuSelectors) {
+        const $menu = $(sel);
+        if ($menu.length) {
+            // 尝试在"管理聊天文件"后面插入（归到聊天管理分组）
+            let inserted = false;
+            $menu.find('.list-group-item, a, div').each(function () {
+                const text = $(this).text().trim();
+                if (text.includes('管理聊天文件') || text.includes('Manage chat')) {
+                    $(this).after(menuItem);
+                    inserted = true;
+                    return false; // break
+                }
+            });
+            // 如果没找到"管理聊天文件"，直接追加到末尾
+            if (!inserted) {
+                $menu.append(menuItem);
+            }
+            console.log(`[${MODULE_NAME}] 搜索菜单项已添加到: ${sel}`);
+            return true;
+        }
+    }
+    return false;
+}
+
 function createSearchButton() {
     const $ = jQuery;
     if ($('#chat-search-btn').length) return; // 已存在则跳过
 
-    // 使用 SillyTavern / TauriTavern 原生 icon-widget 结构，
-    // 这样按钮会自动应用主题样式，与顶部工具栏其他按钮一致
+    // 使用 SillyTavern / TauriTavern 原生 icon-widget 结构
     const iconButton = `
         <div id="chat-search-btn" class="nav-toggle icon-widget flex1" title="搜索聊天记录">
             <span class="flex1"><i class="fa-solid fa-magnifying-glass"></i></span>
         </div>`;
 
-    // 尝试多个可能的容器（兼容 SillyTavern 桌面版和 TauriTavern 移动版）
-    // 优先级：顶部导航栏 → 底部输入栏 → 通用容器
     const selectors = [
-        // 顶部导航栏按钮容器（最高优先级）
         '#top-settings .flex-container',
         '#top-settings .flexnowrap',
         '#top-settings > div',
@@ -513,11 +554,9 @@ function createSearchButton() {
         '#top-settings-header > div',
         '#top-settings-header',
         '#top-settings',
-        // 底部输入栏
         '#send_form .text_complementary',
         '.text_complementary',
         '#send_form .flex1',
-        // 通用容器
         '#chat-settings',
         '#top-settings .flex1',
         '#right-nav-panel .flex1',
@@ -534,14 +573,12 @@ function createSearchButton() {
         }
     }
 
-    // 如果所有容器都没找到，创建固定浮动按钮
     if (!mounted) {
         const floatBtn = `
             <div id="chat-search-btn" class="chat-search-btn chat-search-btn-floating" title="搜索聊天记录">
                 <i class="fa-solid fa-magnifying-glass"></i>
             </div>`;
         $('body').append(floatBtn);
-        console.warn(`[${MODULE_NAME}] 未找到工具栏容器，使用浮动按钮`);
     }
 }
 
@@ -634,6 +671,16 @@ function bindEvents() {
     const $ = jQuery;
 
     $(document).on('click', '#chat-search-btn', toggleSearchPanel);
+
+    // 弹出菜单中的"搜索聊天记录"选项
+    $(document).on('click', '#chat-search-menu-item', function (e) {
+        e.preventDefault();
+        e.stopPropagation();
+        // 关闭弹出菜单
+        $('#dialogue_del_menu, #options, #options_sheld, .options_panel').css('display', 'none');
+        // 打开搜索面板
+        openSearchPanel();
+    });
     $(document).on('click', '#chat-search-close', closeSearchPanel);
     $(document).on('click', '#chat-search-overlay', function (e) {
         if (e.target === this) closeSearchPanel();
@@ -726,7 +773,8 @@ async function init() {
     await loadDependencies();
 
     // 创建 UI
-    createSearchButton();
+    createSearchMenuItem();  // 在弹出菜单中添加"搜索聊天记录"选项
+    createSearchButton();    // 在工具栏添加图标按钮（备选）
     createSearchPanel();
 
     // 绑定事件
@@ -747,7 +795,8 @@ if (typeof jQuery !== 'undefined') {
 // 延迟重试：确保在 TauriTavern 移动端上 UI 元素已就绪
 // 移动端 DOM 加载较慢，需要多次尝试挂载按钮
 function retryMountButton() {
-    createSearchButton();
+    createSearchMenuItem();  // 弹出菜单选项
+    createSearchButton();    // 工具栏图标
     createSearchPanel();
 }
 
