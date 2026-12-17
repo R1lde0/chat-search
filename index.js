@@ -493,25 +493,44 @@ function toggleSearchPanel() {
 
 function createSearchButton() {
     const $ = jQuery;
-    if ($('#chat-search-btn').length) return;
+    if ($('#chat-search-btn').length) return; // 已存在则跳过
 
     const button = `
-        <div id="chat-search-btn" class="chat-search-btn" title="搜索聊天记录 (Ctrl+Shift+F)">
+        <div id="chat-search-btn" class="chat-search-btn" title="搜索聊天记录">
             <i class="fa-solid fa-magnifying-glass"></i>
         </div>`;
 
-    const $header = $(
-        '#chat-settings, ' +
-        '#top-settings .flex1, ' +
-        '#right-nav-panel .flex1, ' +
-        '#chat-settings-buttons, ' +
-        '.chat-header, ' +
-        '#options_button'
-    ).first();
+    // 尝试多个可能的容器（兼容 SillyTavern 桌面版和 TauriTavern 移动版）
+    // 按优先级排序：底部输入栏 → 顶部设置栏 → 通用容器
+    const selectors = [
+        // 底部输入栏左侧按钮区（SillyTavern / TauriTavern 常见结构）
+        '#send_form .text_complementary',
+        '#leftSendForm .text_complementary',
+        '.text_complementary',
+        '#send_form .flex1',
+        '#leftSendForm',
+        // 顶部设置栏
+        '#chat-settings',
+        '#top-settings .flex1',
+        '#right-nav-panel .flex1',
+        '#chat-settings-buttons',
+        '.chat-header',
+        '#options_button',
+        '#form_sheld .flex1',
+    ];
 
-    if ($header.length) {
-        $header.append(button);
-    } else {
+    let mounted = false;
+    for (const sel of selectors) {
+        const $target = $(sel).first();
+        if ($target.length) {
+            $target.append(button);
+            mounted = true;
+            break;
+        }
+    }
+
+    // 如果所有容器都没找到，创建固定浮动按钮
+    if (!mounted) {
         $('body').append(button);
         $('#chat-search-btn').addClass('chat-search-btn-floating');
     }
@@ -717,13 +736,19 @@ if (typeof jQuery !== 'undefined') {
 }
 
 // 延迟重试：确保在 TauriTavern 移动端上 UI 元素已就绪
+// 移动端 DOM 加载较慢，需要多次尝试挂载按钮
+function retryMountButton() {
+    createSearchButton();
+    createSearchPanel();
+}
+
+// app_ready 事件（SillyTavern / TauriTavern 应用就绪）
 globalThis.eventSource?.on?.('app_ready', () => {
-    setTimeout(() => {
-        createSearchButton();
-        createSearchPanel();
-    }, 500);
+    setTimeout(retryMountButton, 500);
+    setTimeout(retryMountButton, 2000);
 });
 
-setTimeout(() => {
-    createSearchButton();
-}, 1500);
+// 多次延迟重试，覆盖各种加载时序
+[1000, 2000, 3000, 5000].forEach(delay => {
+    setTimeout(retryMountButton, delay);
+});
