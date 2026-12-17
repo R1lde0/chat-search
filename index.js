@@ -496,44 +496,66 @@ function createSearchMenuItem() {
     const $ = jQuery;
     if ($('#chat-search-menu-item').length) return; // 已存在则跳过
 
-    // SillyTavern / TauriTavern 的弹出菜单（聊天操作菜单）
-    // 菜单项使用 list-group-item 类，自动适配主题样式
-    const menuItem = `
-        <div class="list-group-item" id="chat-search-menu-item" style="cursor:pointer; display:flex; align-items:center; gap:8px;">
-            <i class="fa-solid fa-magnifying-glass"></i>
-            <span>搜索聊天记录</span>
-        </div>`;
-
-    // 尝试多个可能的菜单容器选择器
-    const menuSelectors = [
-        '#dialogue_del_menu',
-        '#options .list-group',
-        '#options_sheld .list-group',
-        '.options_panel .list-group',
-    ];
-
-    for (const sel of menuSelectors) {
-        const $menu = $(sel);
-        if ($menu.length) {
-            // 尝试在"管理聊天文件"后面插入（归到聊天管理分组）
-            let inserted = false;
-            $menu.find('.list-group-item, a, div').each(function () {
-                const text = $(this).text().trim();
-                if (text.includes('管理聊天文件') || text.includes('Manage chat')) {
-                    $(this).after(menuItem);
-                    inserted = true;
-                    return false; // break
-                }
-            });
-            // 如果没找到"管理聊天文件"，直接追加到末尾
-            if (!inserted) {
-                $menu.append(menuItem);
-            }
-            console.log(`[${MODULE_NAME}] 搜索菜单项已添加到: ${sel}`);
-            return true;
+    // 通过文字内容查找菜单项（不依赖特定 DOM 选择器，兼容 TauriTavern）
+    function findMenuItem(texts) {
+        for (const text of texts) {
+            const $match = $('div, a, li, span, button').filter(function () {
+                return $(this).text().trim() === text;
+            }).last();
+            if ($match.length) return $match;
         }
+        // 部分匹配
+        for (const text of texts) {
+            const $match = $('div, a, li, span, button').filter(function () {
+                var t = $(this).text().trim();
+                return t.indexOf(text) >= 0 && t.length < text.length + 15;
+            }).last();
+            if ($match.length) return $match;
+        }
+        return null;
     }
-    return false;
+
+    // 尝试找到"管理聊天文件"菜单项，找不到就找"继续"
+    const targetTexts = ['管理聊天文件', 'Manage chat files', 'Manage Chat Files'];
+    const fallbackTexts = ['继续', 'Continue', 'AI 帮答', 'AI Help'];
+
+    let $target = findMenuItem(targetTexts);
+    if (!$target || !$target.length) {
+        $target = findMenuItem(fallbackTexts);
+    }
+
+    if (!$target || !$target.length) {
+        console.warn(`[${MODULE_NAME}] 未找到弹出菜单项，将在下次重试`);
+        return false;
+    }
+
+    // 找到菜单项容器（向上查找有兄弟元素的祖先）
+    let $menuItem = $target;
+    if ($menuItem.is('span') || $menuItem.children().length === 0) {
+        $menuItem = $menuItem.parent();
+    }
+    // 继续向上，直到找到有兄弟元素的容器（即菜单项本身）
+    let safety = 0;
+    while ($menuItem.length && $menuItem.siblings().length === 0 && !$menuItem.is('body') && safety < 5) {
+        $menuItem = $menuItem.parent();
+        safety++;
+    }
+
+    // 获取原始菜单项的标签名和 class，确保样式一致
+    const itemTag = ($menuItem.prop('tagName') || 'div').toLowerCase();
+    const itemClass = $menuItem.attr('class') || '';
+    const itemStyle = $menuItem.attr('style') || '';
+
+    // 创建新菜单项（使用与原菜单项相同的标签和 class）
+    const newItemHtml = `<${itemTag} class="${itemClass}" id="chat-search-menu-item" style="cursor:pointer;${itemStyle}">
+        <i class="fa-solid fa-magnifying-glass"></i>
+        <span>&nbsp;搜索聊天记录</span>
+    </${itemTag}>`;
+
+    $menuItem.after(newItemHtml);
+
+    console.log(`[${MODULE_NAME}] 搜索菜单项已添加到弹出菜单 (tag: ${itemTag}, class: ${itemClass})`);
+    return true;
 }
 
 function createSearchButton() {
