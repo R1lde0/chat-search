@@ -495,44 +495,53 @@ function createSearchButton() {
     const $ = jQuery;
     if ($('#chat-search-btn').length) return; // 已存在则跳过
 
-    const button = `
-        <div id="chat-search-btn" class="chat-search-btn" title="搜索聊天记录">
-            <i class="fa-solid fa-magnifying-glass"></i>
+    // 使用 SillyTavern / TauriTavern 原生 icon-widget 结构，
+    // 这样按钮会自动应用主题样式，与顶部工具栏其他按钮一致
+    const iconButton = `
+        <div id="chat-search-btn" class="nav-toggle icon-widget flex1" title="搜索聊天记录">
+            <span class="flex1"><i class="fa-solid fa-magnifying-glass"></i></span>
         </div>`;
 
     // 尝试多个可能的容器（兼容 SillyTavern 桌面版和 TauriTavern 移动版）
-    // 按优先级排序：底部输入栏 → 顶部设置栏 → 通用容器
+    // 优先级：顶部导航栏 → 底部输入栏 → 通用容器
     const selectors = [
-        // 底部输入栏左侧按钮区（SillyTavern / TauriTavern 常见结构）
+        // 顶部导航栏按钮容器（最高优先级）
+        '#top-settings .flex-container',
+        '#top-settings .flexnowrap',
+        '#top-settings > div',
+        '#top-settings-header .flex-container',
+        '#top-settings-header > div',
+        '#top-settings-header',
+        '#top-settings',
+        // 底部输入栏
         '#send_form .text_complementary',
-        '#leftSendForm .text_complementary',
         '.text_complementary',
         '#send_form .flex1',
-        '#leftSendForm',
-        // 顶部设置栏
+        // 通用容器
         '#chat-settings',
         '#top-settings .flex1',
         '#right-nav-panel .flex1',
-        '#chat-settings-buttons',
-        '.chat-header',
-        '#options_button',
-        '#form_sheld .flex1',
     ];
 
     let mounted = false;
     for (const sel of selectors) {
         const $target = $(sel).first();
         if ($target.length) {
-            $target.append(button);
+            $target.append(iconButton);
             mounted = true;
+            console.log(`[${MODULE_NAME}] 搜索按钮已挂载到: ${sel}`);
             break;
         }
     }
 
     // 如果所有容器都没找到，创建固定浮动按钮
     if (!mounted) {
-        $('body').append(button);
-        $('#chat-search-btn').addClass('chat-search-btn-floating');
+        const floatBtn = `
+            <div id="chat-search-btn" class="chat-search-btn chat-search-btn-floating" title="搜索聊天记录">
+                <i class="fa-solid fa-magnifying-glass"></i>
+            </div>`;
+        $('body').append(floatBtn);
+        console.warn(`[${MODULE_NAME}] 未找到工具栏容器，使用浮动按钮`);
     }
 }
 
